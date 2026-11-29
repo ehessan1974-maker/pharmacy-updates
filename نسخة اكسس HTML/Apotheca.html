@@ -1383,7 +1383,14 @@ const $ = id => document.getElementById(id);
 const num = v => { const x = parseFloat(String(v ?? '').replace(/,/g, '')); return isNaN(x) ? 0 : x; };
 const nz = (v, d = 0) => (v === null || v === undefined || v === '' || isNaN(parseFloat(v))) ? d : parseFloat(v);
 const fmt = v => (v === null || v === undefined || v === '') ? '' : (+v).toLocaleString('en-US', {maximumFractionDigits: 4});
+
 const today = () => new Date().toISOString().slice(0, 10);
+
+/*
+const today = new Date().toISOString().split('T')[0];
+document.getElementById('salesInfoDate').value = today;
+*/
+
 const nowTime = () => new Date().toTimeString().slice(0, 8);
 function arDateToInput(s) { // '2025-02-16 00:00:00' -> '2025-02-16'
   if (!s) return '';
