@@ -20,7 +20,7 @@
 
 التشغيل:  python جسر_أكسس.py      (أو انقر تشغيل_الجسر.bat)
 الإعدادات: ملف إعدادات_الجسر.json بجانب هذا الملف (يُنشأ تلقائيًا):
-    db_path    = مسار قاعدة البيانات (الافتراضي E:\\تقسيم قاعدة البيانات\\MDB_be.accdb)
+    db_path    = مسار قاعدة البيانات (الافتراضي C:\\Users\\96393\\Desktop\\Apotheca\\MDB_be.accdb)
     port       = منفذ الخادم المحلي (الافتراضي 8765)
     read_only  = true لمنع أي كتابة (الافتراضي false)
 
@@ -57,7 +57,7 @@ def _clean_path(p):
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE_DIR, "إعدادات_الجسر.json")
-DEFAULT_DB = r"E:\تقسيم قاعدة البيانات\MDB_be.accdb"
+DEFAULT_DB = r"C:\Users\96393\Desktop\Apotheca\MDB_be.accdb"
 DEFAULT_PORT = 8765
 
 # الجداول المسموح الوصول إليها (حماية من أي وصول عرضي لجداول أخرى)
@@ -611,10 +611,17 @@ class Handler(BaseHTTPRequestHandler):
                 from urllib.parse import unquote, parse_qs
                 q = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
                 force = q.get("refresh", ["0"])[0] in ("1", "true")
-                self._send(DAO.table(unquote(p[len("/api/table/")]), refresh=force))
+                seg = p[len("/api/table/"):]
+                name = unquote(seg)
+                # v123c: طباعة تشخيصيّة — تُظهر self.path الخام وseg وname بعد unquote،
+                # لكشف أيّ اقتطاع/إعادة كتابة في طبقة HTTP قبل وصول الطلب إلى _check
+                print("[table] self.path=" + repr(self.path) + "  len=" + str(len(self.path))
+                      + "  seg=" + repr(seg) + "  name=" + repr(name) + "  name_len=" + str(len(name)))
+                self._send(DAO.table(name, refresh=force))
             else:
                 self._send({"ok": False, "error": "مسار غير معروف"}, 404)
         except Exception as e:
+            print("✗ خطأ GET " + p + ": " + str(e)[:300])
             self._send({"ok": False, "error": str(e)[:300]}, 500)
 
     def _pick(self):
@@ -663,6 +670,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send({"ok": False, "error": "عملية غير معروفة"}, 404)
         except Exception as e:
+            print("✗ خطأ POST " + p + ": " + str(e)[:300])
             self._send({"ok": False, "error": str(e)[:300]}, 500)
 
     def _config(self, body):
