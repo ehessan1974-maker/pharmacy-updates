@@ -44,6 +44,17 @@ try:
 except Exception:
     pass
 
+
+def _clean_path(p):
+    """v123b: نظّف المسار من محارف التحكّم الخفيّة (Bidi/zero-width/C0/C1) التي
+    تتسلّل عند نسخ المسار من سياق RTL فتُكسر مطابقة os.path.exists دون أن يظهر
+    الفرق بصريًا — بلاغ «لا يوجد ملف قاعدة البيانات في المسار» رغم ظهوره صحيحًا."""
+    if not p:
+        return p
+    import unicodedata
+    return "".join(ch for ch in p if unicodedata.category(ch)[0] != "C").strip()
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE_DIR, "إعدادات_الجسر.json")
 DEFAULT_DB = r"E:\تقسيم قاعدة البيانات\MDB_be.accdb"
@@ -84,6 +95,7 @@ def load_cfg():
                 CFG[k] = user[k]
     except Exception:
         pass
+    CFG["db_path"] = _clean_path(CFG.get("db_path") or "")   # v123b: نظّف محارف Bidi الخفيّة
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(CFG, f, ensure_ascii=False, indent=2)
 
@@ -104,7 +116,7 @@ class Dao:
     ACCESS_EPOCH = datetime.datetime(1899, 12, 30)
 
     def __init__(self, db_path):
-        self.db_path = db_path
+        self.db_path = _clean_path(db_path)   # v123b: نظّف محارف Bidi الخفيّة من المسار
         self.kind = "odbc"
         self.lock = threading.RLock()
         self.conn = None
@@ -656,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
     def _config(self, body):
         """اختيار قاعدة من البرنامج: db_path (إلزامي) + read_only (اختياري)"""
         global CFG
-        p = str(body.get("db_path") or "").strip().strip('"')
+        p = _clean_path(str(body.get("db_path") or "").strip().strip('"'))   # v123b: نظّف محارف Bidi
         if not p:
             raise ValueError("لم يُرسل مسار قاعدة البيانات")
         if not os.path.exists(p):
