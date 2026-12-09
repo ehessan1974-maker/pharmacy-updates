@@ -605,6 +605,18 @@ class Handler(BaseHTTPRequestHandler):
                                 "tables": []})
             elif p == "/pick":
                 self._pick()
+            elif p == "/whoami":
+                # v176: اسم مستخدم ويندوز واسم الجهاز — مثل Environ$("username") & " from : " & Environ$("computername")
+                # يقرأه التطبيق لتعبئة خانة (المستخدم) في رأس بيانات فاتورة المبيعات تلقائيًا
+                u176 = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+                h176 = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or ""
+                if not h176:
+                    try:
+                        import socket as _s176
+                        h176 = _s176.gethostname()
+                    except Exception:
+                        h176 = ""
+                self._send({"ok": True, "user": u176, "host": h176})
             elif p.startswith("/api/table/"):
                 if DAO is None:
                     raise ValueError("لم يتم اختيار قاعدة البيانات بعد — استخدم زر اختيار القاعدة في البرنامج")
