@@ -15,12 +15,12 @@
   3. صفوف الإدخال التي أُهملت كل أعمدتها تُهمل بدل بناء INSERT () غير صالح
      (بقي من v122)، ورسالة «تاريخ/وقت غير مفهوم» تذكر اسم العمود.
 (سجل v122 وما قبله محفوظ أسفل التوثيق الأصلي)
-يربط برنامج «Apotheca.html» مباشرة بقاعدة أكسس الأصلية MDB_be.accdb
+يربط برنامج «Apotheca.html» مباشرة بقاعدة أكسس الأصلية mydb.accdb
 بدون أي تحويل: الملف نفسه هو قاعدة البيانات الوحيدة — قراءة وكتابة فورية.
 
 التشغيل:  python جسر_أكسس.py      (أو انقر تشغيل_الجسر.bat)
 الإعدادات: ملف إعدادات_الجسر.json بجانب هذا الملف (يُنشأ تلقائيًا):
-    db_path    = مسار قاعدة البيانات (الافتراضي C:\\Users\\96393\\Desktop\\Apotheca\\MDB_be.accdb)
+    db_path    = مسار قاعدة البيانات (الافتراضي C:\\Users\\96393\\Desktop\\Apotheca\\mydb.accdb)
     port       = منفذ الخادم المحلي (الافتراضي 8765)
     read_only  = true لمنع أي كتابة (الافتراضي false)
 
@@ -57,7 +57,7 @@ def _clean_path(p):
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE_DIR, "إعدادات_الجسر.json")
-DEFAULT_DB = r"C:\Users\96393\Desktop\Apotheca\MDB_be.accdb"
+DEFAULT_DB = r"C:\Users\96393\Desktop\Apotheca\mydb.accdb"
 DEFAULT_PORT = 8765
 
 # الجداول المسموح الوصول إليها (حماية من أي وصول عرضي لجداول أخرى)
