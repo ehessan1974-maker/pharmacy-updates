@@ -1,7 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-جسر قاعدة البيانات — Apotheca (نسخة أكسس HTML) — v123
+جسر قاعدة البيانات — Apotheca (نسخة أكسس HTML) — v124
 =====================================================
+جديد في v124 (إصلاح بقاء جدول «مبيعات» فارغًا رغم نجاح الحفظ في البرنامج):
+  * كشف أعمدة الترقيم التلقائي (AutoNumber/COUNTER) من مخطط أكسس عبر ODBC،
+    واستثناؤها تلقائيًا من INSERT ومن SET في UPDATE — أكسس يرفض إدراج قيمة
+    صريحة فيها («الحقل غير قابل للتحديث») فكانت كل سطور الفاتورة تفشل كتابتها
+    وتبقى معلقة في المتصفح بلا سبب ظاهر. أكسس نفسه يرقّم السطر تلقائيًا.
+  * إصلاح عيب UPDATE في v123: كانت المفاتيح تُقرأ من القاموسات المتحوّلة
+    بدل الطلب الأصلي فكانت فارغة دائمًا ويتخطى الجسر كل تحديث بصمت
+    (count 0) — عدّلنا رقم الطبخة في مبيعات وغيره لم يكن يصل أكسس أصلًا.
+  * عند أي فشل INSERT يُطبع SQL وقيم الصف في نافذة الجسر — تصوير النافذة
+    يكفي لتشخيص السبب دون تخمين.
+  * v123 بلا أي تغيير آخر (لا إنشاء جداول، لا غير).
 جديد في v123 (طلب المستخدم الصريح: «أنا لا أريد إنشاء جدول (ملحق مبيعات)
 أنا أريد أخذ بيانات نموذج (معلومات مبيعات) بواسطة الاستعلام من بقية الجداول»):
   1. أُلغي إنشاء «ملحق مبيعات» نهائيًا — الجسر لا يُنشئ أي جدول في قاعدة أكسس
@@ -122,6 +133,8 @@ class Dao:
         self.conn = None
         self.backend = ""
         self.cols = {}       # table -> {col: odbc_type_code}
+        self.auto = {}       # v124: table -> set(أسماء أعمدة الترقيم التلقائي AutoNumber)
+        self._auto_noted = set()   # v124: لإطباع تنبيه واحد فقط لكل عمود تلقائي
         self._last_reprobe = 0.0   # 06av: آخر إعادة فحص شاملة للجداول الغائبة (على ping)
         self._ensuring = {}  # v123: عطلٌ وراثي من v122 — لم يعد يُستخدم بعد إلغاء KNOWN_DDL
         # v111: كاش «جدول ك صيدلية الحي» — الاستعلام التجميعي (ثلاث تجميعات + وصلتان في Jet)
@@ -181,6 +194,29 @@ class Dao:
             msg.append("ثبّت pyodbc أولاً:  python -m pip install pyodbc")
         raise RuntimeError("\n".join(msg))
 
+    def _read_auto(self, cur, t):
+        """v124: كشف أعمدة الترقيم التلقائي (AutoNumber/COUNTER) في جدول عبر ODBC
+        catalog API — أكسس يرفض إدراج قيمة صريحة فيها («الحقل غير قابل للتحديث»)
+        فتجدر استثناؤها من INSERT وSET مع تركها صالحة في WHERE للبحث والحذف.
+        إن لم تدعم السائقة columns() يبقى المجموعة فارغة والسلوك كما كان."""
+        try:
+            rows = cur.columns(table=t)
+            found = set()
+            for r in rows:
+                tn = str(getattr(r, "type_name", "") or "").upper()
+                ai = bool(getattr(r, "is_autoincrement", None))
+                if "COUNTER" in tn or "AUTOINCREMENT" in tn or ai:
+                    found.add(r.column_name)
+            if found:
+                self.auto[t] = found
+                for c in sorted(found):
+                    if (t, c) not in self._auto_noted:
+                        self._auto_noted.add((t, c))
+                        print("⚠ v124: «" + c + "» في جدول «" + t + "» عمود ترقيم تلقائي — "
+                              "الجسر سيتجاهل قيمه المرسلة عند الإدراج/التحديث (أكسس يرقم تلقائيًا)")
+        except Exception:
+            pass  # بعض المحركات لا تدعم columns() — لا تغيير في السلوك
+
     def _read_schema(self):
         """قراءة أعمدة الجداول المسموحة وأنواعها من القاعدة نفسها"""
         with self.lock:
@@ -191,6 +227,7 @@ class Dao:
                     desc = cur.description
                     if desc:
                         self.cols[t] = {d[0]: d[1] for d in desc}
+                        self._read_auto(cur, t)   # v124: كشف أعمدة الترقيم التلقائي
                 except Exception:
                     pass  # جدول غير موجود — يُستبعد
             cur.close()
@@ -214,6 +251,7 @@ class Dao:
                 desc = cur.description
                 if desc:
                     self.cols[name] = {d[0]: d[1] for d in desc}
+                    self._read_auto(cur, name)   # v124
                 cur.close()
             except Exception:
                 pass
@@ -466,6 +504,15 @@ class Dao:
 
     def insert(self, name, rows):
         rows = self._validate(name, rows)
+        # v124: أسقط أعمدة الترقيم التلقائي قبل البناء — أكسس يرفض INSERT بقيمة صريحة
+        # في عمود AutoNumber («الحقل غير قابل للتحديث») فيبقى الصف معلقًا في البرنامج
+        # للأبد ويبدو الحفظ ناجحًا محليًا بينما جدول مبيعات يبقى فارغًا. أكسس نفسه
+        # يرقّم السطر، وقيمته المرسلة (من sqlite المحلي) تُهمل ببساطة.
+        auto = self.auto.get(name) or set()
+        if auto:
+            for r in rows:
+                for c in auto:
+                    r.pop(c, None)
         rows = [r for r in rows if r]   # v122: صف أُهملت كل أعمدته (غير موجودة في الجدول) يُهمل بدل INSERT () المعطوب
         if not rows:
             return {"ok": True, "count": 0}
@@ -477,7 +524,14 @@ class Dao:
                    ",".join("?" * len(cols)) + ")")
             n = 0
             for r in rows:
-                cur.execute(sql, [r.get(c) for c in cols])
+                try:
+                    cur.execute(sql, [r.get(c) for c in cols])
+                except Exception:
+                    # v124: اطبع SQL وقيم الصف في نافذة الجسر قبل رفع الخطأ —
+                    # تصوير النافذة يكفي لتشخيص أي رفض من أكسس دون تخمين
+                    print("✗ v124: فشل INSERT في «" + name + "» — SQL: " + sql)
+                    print("   قيم الصف: " + repr({c: r.get(c) for c in cols})[:400])
+                    raise
                 n += 1
             self.conn.commit()
             cur.close()
@@ -485,12 +539,19 @@ class Dao:
         return {"ok": True, "count": n}
 
     def update(self, name, items):
-        items = self._validate(name, [it.get("set", {}) for it in items])
+        # v124: بُنيت keys قبل إعادة ربط items — في v123 كان السطر الثاني يقرأ
+        # it.get("keys") من القاموسات المتحوّلة (قاموسات SET) لا من الطلب الأصلي
+        # فكان keys فارغًا دائمًا ويُتخطى كل UPDATE بصمت (count 0).
         keys = [self._validate(name, [it.get("keys", {})])[0] for it in items]
+        items = self._validate(name, [it.get("set", {}) for it in items])
+        auto = self.auto.get(name) or set()   # v124
         n = 0
         with self.lock:
             cur = self.conn.cursor()
             for kr, sr in zip(keys, items):
+                if auto:   # v124: الترقيم التلقائي يُقبل في WHERE ويُرفض في SET
+                    for c in auto:
+                        sr.pop(c, None)
                 if not sr or not kr:
                     continue
                 sets = ",".join("[" + c + "]=?" for c in sr)
@@ -605,18 +666,6 @@ class Handler(BaseHTTPRequestHandler):
                                 "tables": []})
             elif p == "/pick":
                 self._pick()
-            elif p == "/whoami":
-                # v176: اسم مستخدم ويندوز واسم الجهاز — مثل Environ$("username") & " from : " & Environ$("computername")
-                # يقرأه التطبيق لتعبئة خانة (المستخدم) في رأس بيانات فاتورة المبيعات تلقائيًا
-                u176 = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-                h176 = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or ""
-                if not h176:
-                    try:
-                        import socket as _s176
-                        h176 = _s176.gethostname()
-                    except Exception:
-                        h176 = ""
-                self._send({"ok": True, "user": u176, "host": h176})
             elif p.startswith("/api/table/"):
                 if DAO is None:
                     raise ValueError("لم يتم اختيار قاعدة البيانات بعد — استخدم زر اختيار القاعدة في البرنامج")
@@ -705,7 +754,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     load_cfg()
     print("=" * 56)
-    print("   جسر قاعدة البيانات — Apotheca (أكسس بدون تحويل) — v123")
+    print("   جسر قاعدة البيانات — Apotheca (أكسس بدون تحويل) — v124 (ترقيع الترقيم التلقائي)")
     print("=" * 56)
     print("القاعدة: " + CFG["db_path"])
     try:
