@@ -1,7 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-جسر قاعدة البيانات — Apotheca (نسخة أكسس HTML) — v124
+جسر قاعدة البيانات — Apotheca (نسخة أكسس HTML) — v125
 =====================================================
+جديد في v125 (ذرية الكتابة — لا كتابة جزئية ولا تكرار عند إعادة المحاولة):
+  * عند فشل أي صف داخل دفعة INSERT أو أي عنصر داخل UPDATE أو DELETE تُلغى
+    المعاملة كاملة (rollback) وترتفع رسالة صريحة تحمل رقم الصف الفاشل وعبارة
+    «لم يُكتب أي صف» — سابقاً كانت الصفوف المنفذة قبل الفشل تبقى في معاملة
+    مفتوحة على الاتصال المشترك، فتُسقط بصمت داخل commit() لأي عملية كتابة
+    تالية (فاتورة جزئية تظهر في أكسس)، ثم يعيد طابور البرنامج إرسال المجموعة
+    كاملة فتُدرج من جديد → تكرار صفوف المبيعات/المشتريات.
+  * قبل كل دفعة كتابة يُجرى rollback احترازي لتنظيف أي معاملة متروكة من
+    فشل قديم (لا يضر إن لم توجد معاملة مفتوحة).
+  * الذرية الكاملة مضمونة عبر pyodbc/ODBC (السائقة)؛ عبر adodbapi/OLE DB
+    يكون التراجع بجهدٍ ممكن (الاستدعاءات محاطة بtry) — وفي أسوأ الحال يبقى
+    السلوك كما كان، بلا أسوأ.
 جديد في v124 (إصلاح بقاء جدول «مبيعات» فارغًا رغم نجاح الحفظ في البرنامج):
   * كشف أعمدة الترقيم التلقائي (AutoNumber/COUNTER) من مخطط أكسس عبر ODBC،
     واستثناؤها تلقائيًا من INSERT ومن SET في UPDATE — أكسس يرفض إدراج قيمة
@@ -432,6 +444,16 @@ class Dao:
                 self._k_cache.update({"at": 0.0, "payload": None})
                 self._k_cond.notify_all()
 
+    def _tx_clean(self):
+        """v125: تأكد أن المعاملة نظيفة قبل بدء دفعة كتابة — أي صفوف منفذة معلّقة
+        من فشل سابق (لم تُلغَ حينها) تُراجع هنا كي لا تُسقط بصمت داخل commit()
+        لهذه الدفعة أو أي كتابة لاحقة. الاستدعاء محاط بtry لأن بعض المحركات
+        ترفض rollback بلا معاملة مفتوحة — وحينها لا شيء يُلغى أصلًا."""
+        try:
+            self.conn.rollback()
+        except Exception:
+            pass
+
     def table_k_pharmacy(self, refresh=False):
         """v111: كاش + طلب حاسوب واحد — الاستعلام الثقيل يُنفَّذ مرة كل 60 ثانية
         مهما تعددت الطلبات، والبقية تنتظر النتيجة الجاهزة بدل تراكمها خلف القفل."""
@@ -517,21 +539,33 @@ class Dao:
         if not rows:
             return {"ok": True, "count": 0}
         with self.lock:
+            self._tx_clean()   # v125: نظّف أي معاملة متروكة قبل الدفعة
             cur = self.conn.cursor()
             cols = list(rows[0].keys())
             sql = ("INSERT INTO [" + name + "] (" +
                    ",".join("[" + c + "]" for c in cols) + ") VALUES (" +
                    ",".join("?" * len(cols)) + ")")
             n = 0
-            for r in rows:
+            for i, r in enumerate(rows):
                 try:
                     cur.execute(sql, [r.get(c) for c in cols])
-                except Exception:
+                except Exception as e:
+                    # v125: ألغِ المعاملة كاملة — الصفوف المنفذة قبل الفشل لا تُكتب،
+                    # وإعادة إرسال المجموعة من طابور البرنامج لا تكرر شيئًا (كل شيء أو لا شيء)
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
                     # v124: اطبع SQL وقيم الصف في نافذة الجسر قبل رفع الخطأ —
                     # تصوير النافذة يكفي لتشخيص أي رفض من أكسس دون تخمين
-                    print("✗ v124: فشل INSERT في «" + name + "» — SQL: " + sql)
+                    print("✗ v125: فشل INSERT في «" + name + "» — الصف " + str(i + 1) + " من " + str(len(rows)) + " — أُلغيت المعاملة كلها: لم يُكتب أي صف في أكسس")
+                    print("   SQL: " + sql)
                     print("   قيم الصف: " + repr({c: r.get(c) for c in cols})[:400])
-                    raise
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                    raise RuntimeError("فشل إدراج الصف " + str(i + 1) + " من " + str(len(rows)) + " في «" + name + "»: " + str(e).split("\n")[0][:200] + " — لم يُكتب أي صف (أُلغيت المعاملة) وسيُعاد إرسال المجموعة كاملة")
                 n += 1
             self.conn.commit()
             cur.close()
@@ -547,8 +581,11 @@ class Dao:
         auto = self.auto.get(name) or set()   # v124
         n = 0
         with self.lock:
+            self._tx_clean()   # v125
             cur = self.conn.cursor()
+            ki = 0
             for kr, sr in zip(keys, items):
+                ki += 1
                 if auto:   # v124: الترقيم التلقائي يُقبل في WHERE ويُرفض في SET
                     for c in auto:
                         sr.pop(c, None)
@@ -556,8 +593,20 @@ class Dao:
                     continue
                 sets = ",".join("[" + c + "]=?" for c in sr)
                 whs = " AND ".join("([" + c + "]=? OR ([" + c + "] IS NULL AND ? IS NULL))" for c in kr)
-                cur.execute("UPDATE [" + name + "] SET " + sets + " WHERE " + whs,
-                            list(sr.values()) + list(kr.values()) + list(kr.values()))
+                try:
+                    cur.execute("UPDATE [" + name + "] SET " + sets + " WHERE " + whs,
+                                list(sr.values()) + list(kr.values()) + list(kr.values()))
+                except Exception as e:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    print("✗ v125: فشل UPDATE في «" + name + "» — العنصر " + str(ki) + " من " + str(len(items)) + " — أُلغيت المعاملة كلها: لم يُكتب أي تحديث في أكسس")
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                    raise RuntimeError("فشل تحديث العنصر " + str(ki) + " من " + str(len(items)) + " في «" + name + "»: " + str(e).split("\n")[0][:200] + " — لم يُكتب أي تحديث (أُلغيت المعاملة) وسيُعاد إرسال المجموعة كاملة")
                 n += cur.rowcount if cur.rowcount > 0 else 0
             self.conn.commit()
             cur.close()
@@ -568,13 +617,28 @@ class Dao:
         rows = self._validate(name, rows)
         n = 0
         with self.lock:
+            self._tx_clean()   # v125
             cur = self.conn.cursor()
+            di = 0
             for kr in rows:
+                di += 1
                 if not kr:
                     continue
                 whs = " AND ".join("([" + c + "]=? OR ([" + c + "] IS NULL AND ? IS NULL))" for c in kr)
-                cur.execute("DELETE FROM [" + name + "] WHERE " + whs,
-                            list(kr.values()) + list(kr.values()))
+                try:
+                    cur.execute("DELETE FROM [" + name + "] WHERE " + whs,
+                                list(kr.values()) + list(kr.values()))
+                except Exception as e:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    print("✗ v125: فشل DELETE في «" + name + "» — العنصر " + str(di) + " من " + str(len(rows)) + " — أُلغيت المعاملة كلها: لم يُحذف شيء في أكسس")
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                    raise RuntimeError("فشل حذف العنصر " + str(di) + " من " + str(len(rows)) + " في «" + name + "»: " + str(e).split("\n")[0][:200] + " — لم يُحذف شيء (أُلغيت المعاملة) وسيُعاد إرسال المجموعة كاملة")
                 n += max(cur.rowcount, 0)
             self.conn.commit()
             cur.close()
@@ -754,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     load_cfg()
     print("=" * 56)
-    print("   جسر قاعدة البيانات — Apotheca (أكسس بدون تحويل) — v124 (ترقيع الترقيم التلقائي)")
+    print("   جسر قاعدة البيانات — Apotheca (أكسس بدون تحويل) — v125 (ذرية الكتابة: rollback عند أي فشل)")
     print("=" * 56)
     print("القاعدة: " + CFG["db_path"])
     try:
