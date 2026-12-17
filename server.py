@@ -6,6 +6,10 @@
 
 import os
 import sys
+import json
+import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime, date
 from pathlib import Path
 
@@ -252,6 +256,234 @@ def invoice_record_values(item):
     )
 
 
+# ================== مرآة جدول (مبيعات) ==================
+# سبب المشكلة الأصلي: /save_invoice كان يكتب فقط في «فاتورة مبيعات رؤوس / فاتورة مبيعات ربط /
+# فاتورة مبيعات» ولا يوجد أي كود يكتب في جدول (مبيعات) — فيبقى الجدول فارغًا رغم نجاح الحفظ.
+# الحل: بعد حفظ الفاتورة تُنسخ الأصناف تلقائيًا إلى جدول (مبيعات):
+#   1) في قاعدة الخادم النشطة نفسها (يُنشأ الجدول إن غاب — على المحركات المتوافقة مع SQLite).
+#   2) وعبر الجسر إلى قاعدة أكسس إن كان الجسر يعمل (إعدادات_الجسر.json، المنفذ 8765 افتراضيًا)
+#      حتى يظهر الأثر في «ك صيدلية» و«معلومات مبيعات» المحسوبَين من جدول (مبيعات) في أكسس.
+# فشل المرآة لا يُفشل حفظ الفاتورة أبدًا — يُعاد كتحذير داخل الاستجابة (حقل mirror).
+
+SALES_TABLE = "مبيعات"
+
+# (عمود في جدول مبيعات ← مفتاح في بيانات الصنف/الفاتورة)
+SALES_MIRROR_FIELDS = (
+    ("رقم الفاتورة", "invoice_number"),
+    ("التاريخ", "iso_date"),
+    ("الوقت", "iso_time"),
+    ("المستخدم", "user"),
+    ("من", "from"),
+    ("إلى", "to"),
+    ("المادة", "name"),
+    ("الكمية", "quantity"),
+    ("رقم الطبخة", "batchNo"),
+    ("سعر المبيع", "sellPrice"),
+    ("حسم %", "discountPercent"),
+    ("قيمة الحسم", "discountValue"),
+    ("الإجمالي قبل الحسم", "totalBefore"),
+    ("الإجمالي بعد الحسم", "totalAfterDiscount"),
+    ("التكلفة", "cost"),
+    ("إجمالي التكلفة", "totalCost"),
+    ("إجمالي الربح", "totalProfit"),
+    ("نسبة الربح", "profitPercentReal"),
+)
+
+SALES_MIRROR_NUMERIC = {
+    "الكمية", "سعر المبيع", "حسم %", "قيمة الحسم", "الإجمالي قبل الحسم",
+    "الإجمالي بعد الحسم", "التكلفة", "إجمالي التكلفة", "إجمالي الربح", "نسبة الربح",
+}
+
+
+def sales_mirror_row(item, invoice_number, iso_date, iso_time, header=None):
+    """صف واحد جاهز للكتابة في (مبيعات) من صنف الفاتورة ورأسها."""
+    header = header or {}
+    vals = {
+        "invoice_number": str(invoice_number or "") or None,
+        "iso_date": iso_date,
+        "iso_time": iso_time,
+        "user": header.get("user") or None,
+        "from": header.get("from") or None,
+        "to": header.get("to") or None,
+        "name": str(item.get("name") or "").strip(),
+        "quantity": safe_num(item.get("quantity")),
+        "batchNo": item.get("batchNo") or None,
+        "sellPrice": safe_num(item.get("sellPrice")),
+        "discountPercent": safe_num(item.get("discountPercent")),
+        "discountValue": safe_num(item.get("discountValue"), float),
+        "totalBefore": safe_num(item.get("quantity")) * safe_num(item.get("sellPrice")),
+        "totalAfterDiscount": safe_num(item.get("totalAfterDiscount")),
+        "cost": safe_num(item.get("cost")),
+        "totalCost": safe_num(item.get("totalCost")),
+        "totalProfit": safe_num(item.get("totalProfit")),
+        "profitPercentReal": safe_num(item.get("profitPercentReal")),
+    }
+    return {col: vals.get(key) for col, key in SALES_MIRROR_FIELDS}
+
+
+def detect_table_columns(conn, name):
+    """كشف أعمدة الجدول الفعلي على أي محرك: PRAGMA لـ SQLite ثم فحص SELECT بلا صفوف لغيره."""
+    try:
+        rows = conn.execute('PRAGMA table_info("%s")' % name).fetchall()
+        if rows:
+            cols = []
+            for r in rows:
+                try:
+                    nm = r["name"] if isinstance(r, dict) or hasattr(r, "keys") else r[1]
+                except Exception:
+                    nm = r[1]
+                if nm:
+                    cols.append(str(nm))
+            if cols:
+                return cols
+    except Exception:
+        pass
+    for probe in ('SELECT * FROM "%s" WHERE 1 = 0', 'SELECT * FROM [%s] WHERE 1 = 0'):
+        try:
+            cur = conn.cursor()
+            cur.execute(probe % name)
+            if cur.description:
+                cols = [str(d[0]) for d in cur.description]
+                cur.close()
+                if cols:
+                    return cols
+        except Exception:
+            continue
+    return []
+
+
+def ensure_sales_table(conn):
+    """إنشاء جدول (مبيعات) في قاعدة الخادم إن كان المحرك يدعم DDL بأسلوب SQLite — لا يُنشأ في أكسس."""
+    try:
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS "%s" (' % SALES_TABLE +
+            ", ".join('"%s" %s' % (c, "REAL" if c in SALES_MIRROR_NUMERIC else "TEXT")
+                      for c, _k in SALES_MIRROR_FIELDS) +
+            ")"
+        )
+        conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def mirror_sales_local(conn, rows):
+    """كتابة الصفوف في (مبيعات) داخل قاعدة الخادم النشطة — بالأعمدة الموجودة فعليًا فقط."""
+    try:
+        cols = detect_table_columns(conn, SALES_TABLE)
+        if not cols:
+            if not ensure_sales_table(conn):
+                return {"ok": False, "count": 0,
+                        "error": "جدول مبيعات غير موجود في قاعدة الخادم وفشل إنشاؤه"}
+            cols = detect_table_columns(conn, SALES_TABLE)
+        cols = [str(c).strip() for c in cols if str(c).strip()]
+        out = []
+        for r in rows:
+            o = {c: r[c] for c in cols if c in r}
+            if o.get("المادة"):
+                out.append(o)
+        if not out:
+            return {"ok": True, "count": 0}
+        cur = conn.cursor()
+        n = 0
+        for o in out:
+            names = list(o.keys())
+            sql = ('INSERT INTO "%s" (' % SALES_TABLE +
+                   ",".join('"%s"' % c for c in names) + ") VALUES (" +
+                   ",".join("?" * len(names)) + ")")
+            cur.execute(sql, [o[c] for c in names])
+            n += 1
+        conn.commit()
+        cur.close()
+        return {"ok": True, "count": n}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "count": 0, "error": str(e)[:200]}
+
+
+def delete_sales_local(conn, invoice_number):
+    """حذف صفوف الفاتورة القديمة من (مبيعات) المحلية قبل الاستبدال (إن وُجد عمود رقم الفاتورة)."""
+    try:
+        cols = [str(c).strip() for c in (detect_table_columns(conn, SALES_TABLE) or [])]
+        if cols and "رقم الفاتورة" in cols:
+            cur = conn.cursor()
+            cur.execute('DELETE FROM "%s" WHERE "رقم الفاتورة" = ?' % SALES_TABLE, (invoice_number,))
+            conn.commit()
+            cur.close()
+        return {"ok": True}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": str(e)[:200]}
+
+
+def bridge_settings():
+    """منفذ الجسر من إعدادات_الجسر.json (افتراضي 8765) — None إن لم توجد إعدادات."""
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "إعدادات_الجسر.json")
+        if not os.path.exists(p):
+            return None
+        with open(p, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        return int(cfg.get("port") or 8765)
+    except Exception:
+        return None
+
+
+def mirror_sales_bridge(rows, delete_invoice_number=None):
+    """إرسال الصفوف إلى جدول (مبيعات) في أكسس عبر الجسر — أفضل جهد:
+    يُتجاهل بأمان إن لم يكن الجسر يعمل، ويعيد التحذير عند فشل الإرسال."""
+    port = bridge_settings()
+    if port is None:
+        return {"ok": True, "count": 0, "skipped": "لا يوجد إعدادات_الجسر.json — لا يوجد جسر"}
+    base = "http://127.0.0.1:%d/api/%s/" % (port, urllib.parse.quote(SALES_TABLE))
+    out = {"ok": True, "count": 0}
+    try:
+        if delete_invoice_number:
+            req = urllib.request.Request(
+                base + "delete",
+                data=json.dumps({"rows": [{"رقم الفاتورة": delete_invoice_number}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                json.loads(resp.read().decode("utf-8") or "{}")
+        if rows:
+            req = urllib.request.Request(
+                base + "insert",
+                data=json.dumps({"rows": rows}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                r = json.loads(resp.read().decode("utf-8") or "{}")
+            if r.get("ok"):
+                out["count"] = int(r.get("count") or 0)
+            else:
+                out.update({"ok": False, "error": str(r.get("error") or "فشل إدخال الجسر")[:200]})
+    except Exception as e:
+        out.update({"ok": False, "error": str(e)[:200]})
+    return out
+
+
+def mirror_sales(conn, header, items, invoice_number, iso_date, iso_time, replacing=False):
+    """نسخ أصناف الفاتورة إلى جدول (مبيعات): قاعدة الخادم + الجسر/أكسس. لا يُفشل الحفظ أبدًا."""
+    result = {}
+    try:
+        rows = [sales_mirror_row(it, invoice_number, iso_date, iso_time, header)
+                for it in items if str(it.get("name") or "").strip()]
+        if replacing:
+            result["local_delete"] = delete_sales_local(conn, invoice_number)
+        if rows:
+            result["local"] = mirror_sales_local(conn, rows)
+        result["bridge"] = mirror_sales_bridge(
+            rows, delete_invoice_number=invoice_number if replacing else None)
+    except Exception as e:
+        result["error"] = str(e)[:200]
+    return result
+
+
 @app.route("/save_invoice", methods=["POST"])
 def save_invoice():
     conn = None
@@ -329,8 +561,17 @@ def save_invoice():
             """, (cur.lastrowid, invoice_number))
 
         conn.commit()
+
+        # v-mirror: نسخ الأصناف إلى جدول (مبيعات) — قاعدة الخادم + الجسر/أكسس
+        # (استبدال فاتورة قديمة يحذف صفوفها السابقة من مبيعات أولاً حتى لا تتضاعف الكميات)
+        mirror_info = mirror_sales(
+            conn, header, items, invoice_number, iso_date, iso_time,
+            replacing=bool(exists),
+        )
+
         conn.close()
-        return jsonify({"status": "success"})
+        conn = None
+        return jsonify({"status": "success", "mirror": mirror_info})
 
     except Exception as e:
         print("🔥 ERROR save_invoice:", e)
