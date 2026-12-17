@@ -1895,6 +1895,7 @@ function evalExpr(expr) {
 /* =====================================================================
    قاعدة البيانات المحلية (بديل الجداول)
    ===================================================================== */
+const ACCESS_ONLY_MODE = true;   /* v224: Access هو مصدر بيانات العمل الوحيد — لا استعادة مرآة محلية */
 const DB = {
   cards: [],        // بطاقات المواد
   purchases: [],    // مشتريات (التاريخية + الجديدة)
@@ -1964,7 +1965,10 @@ function idbOpen() {
     rq.onblocked = () => rej(new Error('idb blocked'));
   });
 }
+const IDB_PENDING_KEYS = new Set(['orders_pendings', 'wh_pendings', 'dabt_pendings', 'dafat_pendings']);
 async function idbSet(k, v) {
+  /* بيانات العرض لا تُخزَّن في المتصفح؛ نُبقي فقط طوابير الكتابة غير المؤكدة مؤقتًا حتى تصل إلى Access. */
+  if (!IDB_PENDING_KEYS.has(String(k))) return;
   const db = await idbOpen();
   try {
     await new Promise((res, rej) => {
@@ -1975,6 +1979,8 @@ async function idbSet(k, v) {
   } finally { try { db.close(); } catch (e) {} }
 }
 async function idbGet(k) {
+  /* لا نقرأ أي مرآة أو جدول عمل قديم من IndexedDB. */
+  if (!IDB_PENDING_KEYS.has(String(k))) return undefined;
   const db = await idbOpen();
   try {
     return await new Promise((res, rej) => {
@@ -1983,6 +1989,19 @@ async function idbGet(k) {
       rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
     });
   } finally { try { db.close(); } catch (e) {} }
+}
+async function clearLegacyWorkCaches() {
+  const keys = ['db_full','orders_sales_cache','orders_tbl','wh_pays_cache','dabt_pur_cache','dabt_sales_cache','dafat_cache'];
+  try {
+    const db = await idbOpen();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', 'readwrite'), store = tx.objectStore('kv');
+        keys.forEach(k => store.delete(k));
+        tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+      });
+    } finally { try { db.close(); } catch (e) {} }
+  } catch (e) { /* عدم وجود مرآة لا يعطل الاتصال المباشر */ }
 }
 function dbSnapshot() {
   return {
@@ -1993,8 +2012,9 @@ function dbSnapshot() {
 }
 let mirrorTimer = null, mirrorFirst = true;
 let DB_READY = false;   /* تُضبط true عند اكتمال الإقلاع — قبلها لا تُكتب مرآة ولا مسودة كي لا يُفسد انطفاء الصفحة أثناء التحميل المحفوظ الصحيح */
-function mirrorNow() { idbSet('db_full', dbSnapshot()).catch(() => {}); }
+function mirrorNow() { if (ACCESS_ONLY_MODE) return; idbSet('db_full', dbSnapshot()).catch(() => {}); }
 function scheduleDbMirror() {
+  if (ACCESS_ONLY_MODE) return;
   /* فورية أول مرة ثم كل ثانية ونصف على الأكثر — الحفظ المتكرر لا يرهق المتصفح،
      وعند مغادرة الصفحة تُكتب فورًا (draftOnLeave) */
   if (mirrorFirst) { mirrorFirst = false; mirrorNow(); return; }
@@ -2008,6 +2028,7 @@ function captureHeader() {
   return { date: g('f_date'), time: g('f_time'), from: g('f_from'), to: g('f_to'), user: g('f_user'), invoiceno: g('f_invoiceno') };
 }
 function writeDraft() {
+  if (ACCESS_ONLY_MODE) return;
   /* لا كتابة قبل اكتمال الإقلاع: حفظا التهيئة المبكران (ترقية الأعمدة/أول حفظ) كانا
      يكتبان مسودة برأس فارغ فوق مسودة ما قبل التحديث الصحيحة فتضيع بيانات الرأس (06a) */
   if (!DB_READY) return;
@@ -2020,6 +2041,7 @@ function writeDraft() {
   } catch (e) { /* الذاكرة فقط */ }
 }
 function readDraft() {
+  /* استعادة مسودة قديمة مرة واحدة عند الترقية فقط؛ تُمسح بعد نجاح الاتصال بأكسس. */
   try {
     const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
     if (d && Array.isArray(d.invoice)) return d;
@@ -2039,6 +2061,7 @@ function restoreDraftHeader(h) {
   set('f_to', h.to); set('f_user', h.user); set('f_invoiceno', h.invoiceno);
 }
 function draftOnLeave() {
+  if (ACCESS_ONLY_MODE) return;
   if (window.__SU_BROKERED) return;   /* 06bj: هذه النسخة استُبدلت بإطار srcdoc — لا يجوز أن تدوس على حالة الأحدث */
   /* تحديث الصفحة (F5) أو إغلاق التبويب أو تغيير قاعدة البيانات: آخر حالة تُكتب قبل المغادرة —
      لكن ليس أثناء إقلاع غير مكتمل (DB_READY=false) فلا تُكتب حالة فارغة فوق المحفوظ الصحيح */
@@ -2051,8 +2074,9 @@ function draftOnLeave() {
 }
 
 async function saveDB() {
-  writeDraft();   /* المسودة صغيرة وتُكتب دومًا في الوضعين — الفاتورة الجارية بكل سطورها لا تضيع */
-  if (BRIDGE.on) { persistLight(); scheduleBridgeSync(); scheduleDbMirror(); return; }
+  if (BRIDGE.on) { scheduleBridgeSync(); return; }
+  if (ACCESS_ONLY_MODE) { toast('الحفظ متوقف: اتصل بقاعدة Access أولاً', 'err'); return false; }
+  writeDraft();
   try {
     const payload = JSON.stringify(dbSnapshot());
     try {
@@ -2074,6 +2098,7 @@ async function saveDB() {
   } catch (e) { /* الذاكرة فقط */ }
 }
 async function loadDB() {
+  if (ACCESS_ONLY_MODE) { DB.cards=[]; DB.purchases=[]; DB.invoice=[]; DB.sales=[]; DB.batches=[]; DB.pharmacy=[]; return false; }
   let o = null;
   try {
     const raw = localStorage.getItem(LS_KEY);
@@ -5479,31 +5504,31 @@ async function init() {
   let br = await probeBridge();
   let choice = readDbChoice();
   /* حوار «الاتصال بقاعدة البيانات» — أول فتح فقط (اقتراح المستخدم)، لاحقًا من الإعدادات أو شريط الحالة */
-  if (!choice) {
+  if (!choice || choice.mode !== 'bridge' || !br || !br.connected) {
     choice = await dbConnDialog(br, false);
-    br = await probeBridge();   /* قد تغيّر الحالة أثناء الحوار (اختيار ملف/تشغيل الجسر) */
+    br = await probeBridge();
   }
   if (choice.mode === 'bridge') setBridgeDisabled(false);
-  if (br && br.connected && choice.mode === 'bridge') {
-    try {
-      await loadFromBridge(br);
-      showBridgeChip();
-    } catch (e) {
-      toast('تعذر التحميل من جسر الأكسس: ' + (e && e.message ? e.message : e) + ' — يعمل الآن على نسخة محلية', 'err');
-      loaded = await loadDB();
-      showBridgeChip();
-    }
-  } else {
-    loaded = await loadDB();
+  if (!br || !br.connected || choice.mode !== 'bridge') {
+    DB.cards=[]; DB.purchases=[]; DB.invoice=[]; DB.sales=[]; DB.batches=[]; DB.pharmacy=[];
     showBridgeChip();
-    if (choice.mode === 'bridge') {
-      if (br && !br.connected) {
-        toast('الجسر يعمل لكن لم تُختر قاعدة البيانات فيه — افتح «الإعدادات ← قاعدة البيانات والاتصال» لاختيار الملف', 'warn');
-      } else {
-        toast('تعذر الوصول إلى جسر قاعدة الأكسس (شغّل تشغيل_الجسر.bat) — سأحاول مجددًا خلال ثوانٍ...', 'err');
-        setTimeout(retryBridgeConnect, 6000);
-      }
-    }
+    toast('لم يتم تشغيل البرنامج: لا يوجد اتصال مباشر بقاعدة Access. شغّل الجسر ثم أعد المحاولة؛ لن تُعرض بيانات محلية قديمة.', 'err');
+    document.documentElement.classList.remove('ph-booting');
+    phBootFinish('بانتظار الاتصال بقاعدة Access');
+    setTimeout(retryBridgeConnect, 6000);
+    return;
+  }
+  try {
+    await loadFromBridge(br);
+    showBridgeChip();
+  } catch (e) {
+    DB.cards=[]; DB.purchases=[]; DB.invoice=[]; DB.sales=[]; DB.batches=[]; DB.pharmacy=[];
+    showBridgeChip();
+    toast('فشل تحميل البيانات مباشرة من Access: ' + (e && e.message ? e.message : e) + ' — لن تُستخدم نسخة محلية بديلة.', 'err');
+    document.documentElement.classList.remove('ph-booting');
+    phBootFinish('تعذر تحميل بيانات Access');
+    setTimeout(retryBridgeConnect, 10000);
+    return;
   }
   phBootProgress(62, 'تحميل البيانات…');   /* v198 */
   if (upgradePurchasesCols()) await saveDB();   /* مطابقة جدول فاتورة مشتريات: 31 عمودًا */
@@ -5560,6 +5585,8 @@ async function init() {
     if (!BRIDGE.on && Array.isArray(draftBoot.pharmacy)) DB.pharmacy = draftBoot.pharmacy;
     restoreDraftHeader(draftBoot.header);
   }
+  /* بعد استعادة المسودة القديمة مرة واحدة، احذف النسخ المحلية للعمل ولا تُنشئ بدائل لها. */
+  try { localStorage.removeItem(DRAFT_KEY); localStorage.removeItem(LS_KEY); localStorage.removeItem(LS_KEY + '_nopurch'); } catch (e) {}
   entryFromRow(null);
   renderFatoraSheet();
   /* 06ag: استعادة جلسة المستخدم — النماذج المفتوحة وحالاتها كلها (بعد استعادة المسودة ورسم الفاتورة) */
@@ -5983,11 +6010,13 @@ async function loadFromBridge(ping) {
   BRIDGE.on = true; BRIDGE.base = ping.base; BRIDGE.db = ping.db; BRIDGE.ro = ping.ro;
   try { localStorage.setItem('fatora_bridge_last', JSON.stringify({ db: ping.db, t: Date.now() })); } catch (e) {}
   buildFingerprints();
+  await clearLegacyWorkCaches();
   mergePendingOnBoot();   /* فاتورة لم تكتمل كتابتها في القاعدة سابقًا؟ أكملها الآن */
   try { if (typeof onBridgeLateConnect === 'function') onBridgeLateConnect(); } catch (e) {}   /* 06as: تحديث فوري لوحدات جدول «مدفوعات» المفتوحة قبل نجاح الاتصال */
 }
 function persistLight() {
-  /* في وضع الجسر: القاعدة الأصلية تحفظ المشتريات والبطاقات — المحلي للفاتورة الجارية والأعداد الصغيرة فقط */
+  /* v224: لا مرآة محلية لبيانات العمل؛ Access هو المصدر الوحيد. */
+  if (ACCESS_ONLY_MODE) return;
   try {
     localStorage.setItem(LS_KEY, JSON.stringify({
       invoice: DB.invoice, sales: DB.sales, batches: DB.batches, pharmacy: DB.pharmacy,
@@ -6122,6 +6151,7 @@ async function retryBridgeConnect() {
   try {
     await loadFromBridge(b2);
     showBridgeChip();
+    if (!DB_READY) { location.reload(); return; }
     fillDatalists();
     renderFatoraSheet();
     toast('تم الاتصال بقاعدة الأكسس الأصلية عبر الجسر — بدون تحويل', 'ok');
@@ -6202,7 +6232,7 @@ function dbConnDialog(initialProbe, fromSettings) {
         <button class="dlg-btn default" id="dbd_conn">✓ الاتصال بهذه القاعدة</button>
         <button class="dlg-btn" id="dbd_pick">📂 اختيار قاعدة أخرى…</button>
         <button class="dlg-btn" id="dbd_re">⟳ إعادة الفحص</button>
-        <button class="dlg-btn" id="dbd_local">💻 العمل بدون قاعدة (محلي)</button>
+        <button class="dlg-btn" id="dbd_local" style="display:none" disabled>💻 العمل بدون قاعدة (محلي)</button>
         <button class="dlg-btn" id="dbd_install" title="البرنامج يحمل ملفي الجسر بداخله — يكتبهما في مجلد تختاره، أو ينزّلهما إن لم يدعم المتصفح الكتابة">💾 حفظ ملفات الجسر تلقائيًا</button>
         ${fromSettings ? '<button class="dlg-btn" id="dbd_cancel" title="إغلاق الحوار مع بقاء الاتصال الحالي كما هو — دون أي تغيير">إلغاء</button>' : ''}
       </div>
@@ -6212,6 +6242,7 @@ function dbConnDialog(initialProbe, fromSettings) {
     const st = back.querySelector('#dbd_state'), hint = back.querySelector('#dbd_hint');
     const bConn = back.querySelector('#dbd_conn'), bPick = back.querySelector('#dbd_pick');
     const bRe = back.querySelector('#dbd_re'), bLocal = back.querySelector('#dbd_local');
+    bLocal.disabled = true; bLocal.title = 'هذا الإصدار يتطلب الاتصال المباشر بقاعدة Access.';
     function render() {
       if (lastProbe && lastProbe.connected) {
         st.innerHTML = '<b style="color:#1a6b2f">✓ الجسر متصل</b> — قاعدة البيانات الحالية:<br><span dir="ltr" style="font-size:12px">' + escHtml(lastProbe.db || '—') + '</span>';
@@ -6285,11 +6316,7 @@ function dbConnDialog(initialProbe, fromSettings) {
       bPick.disabled = false;
     };
     bRe.onclick = reprobe;
-    bLocal.onclick = () => {
-      writeDbChoice({ mode: 'local', t: Date.now() });
-      setBridgeDisabled(true);
-      done({ mode: 'local' });
-    };
+    bLocal.onclick = () => { toast('هذا الإصدار يعمل مباشرة مع قاعدة Access فقط.', 'warn'); };
     const bInst = back.querySelector('#dbd_install');
     bInst.onclick = () => saveBridgeFiles(st);
     const bc = back.querySelector('#dbd_cancel');
@@ -7688,19 +7715,14 @@ function ordKey(s) { return ordNorm(s).toLowerCase(); }
 
 /* ---------- سحب مبيعات وجداول الطلبية المساندة من القاعدة عبر الجسر (بأفضل جهد) ---------- */
 async function ordPullBridge() {
-  let got = false;
+  ORD.sales = []; let got = false;
   if (typeof BRIDGE !== 'undefined' && BRIDGE && BRIDGE.base) {
     try {
       const mv = await bridgeLoadTable('مبيعات');
       ORD.sales = mv.rows || [];
       got = true;
-      try { idbSet('orders_sales_cache', { rows: ORD.sales, ts: Date.now() }); } catch (e) {}
-    } catch (e) { /* مبيعات غير متاحة — تُستخدم النسخة المخزّنة */ }
+    } catch (e) { ORD.sales = []; }
   }
-  if (!ORD.sales) {
-    try { const c = await idbGet('orders_sales_cache'); if (c && Array.isArray(c.rows)) ORD.sales = c.rows; } catch (e) {}
-  }
-  if (!ORD.sales) ORD.sales = [];
   for (const t of ['جديد', 'حصص', 'مطلوب']) {
     if (typeof BRIDGE !== 'undefined' && BRIDGE && BRIDGE.base) {
       try { const j = await bridgeLoadTable(t); ORD.lists[t] = j.rows || []; } catch (e) { ORD.lists[t] = null; }
@@ -8368,6 +8390,7 @@ function whSetSource(txt) { const el = $('wh_src'); if (el) el.textContent = 'ا
    06as: تسجّل paysState (ok = سُحب من القاعدة | mirror = مرآة محفوظة | fail = الجسر مُعد والسحب فشل مع paysErr | local = لا جسر أصلاً)
    لتقول لوحة الدفعات وسطر المصدر وزر «تحديث» الحالة والحل بوضوح بدل «بلا جسر» الإطلاقية */
 async function whPullBridge() {
+  WH.paysAll = []; WH.paysState = 'fail';
   let tried = false, failErr = '';
   if (typeof BRIDGE !== 'undefined' && BRIDGE && BRIDGE.base) {
     tried = true;
@@ -8379,10 +8402,8 @@ async function whPullBridge() {
       return true;
     } catch (e) { failErr = (e && e.message) ? String(e.message) : 'تعذّر الوصول إلى الجسر'; }
   }
-  let mir = false;
-  try { const c = await idbGet('wh_pays_cache'); if (c && Array.isArray(c.rows) && c.rows.length) { WH.paysAll = c.rows; mir = true; } } catch (e) {}   /* 06as: مرآة فارغة لا تُحسب مرآة — تبقى fail/local بوضوح */
-  WH.paysErr = failErr;
-  WH.paysState = mir ? 'mirror' : (tried ? 'fail' : 'local');
+  WH.paysErr = failErr || 'تعذر تحميل المدفوعات من Access';
+  WH.paysState = tried ? 'fail' : 'local';
   return false;
 }
 
@@ -9097,25 +9118,25 @@ function dabSetSource(txt) { const el = $('dab_src'); if (el) el.textContent = '
 
 /* ---------- سحب مشتريات ومبيعات القاعدة عبر الجسر (بمرآتين دون اتصال) ---------- */
 async function dabPullBridge() {
-  let ok = false;
+  DAB.pur = []; DAB.sal = [];
+  let gotPur = false, gotSal = false;
   if (typeof BRIDGE !== 'undefined' && BRIDGE && BRIDGE.base) {
     try {
       const j = await bridgeLoadTable('مشتريات');
       DAB.pur = j.rows || [];
       try { idbSet('dabt_pur_cache', { rows: DAB.pur, ts: Date.now() }); } catch (e) {}
-      ok = true;
+      gotPur = true;
     } catch (e) {}
     try {
       const j2 = await bridgeLoadTable('مبيعات');
       DAB.sal = j2.rows || [];
       try { idbSet('dabt_sales_cache', { rows: DAB.sal, ts: Date.now() }); } catch (e) {}
-      ok = ok || true;
+      gotSal = true;
     } catch (e) {}
-    if (ok) return true;
   }
-  try { const c = await idbGet('dabt_pur_cache'); if (c && Array.isArray(c.rows)) DAB.pur = c.rows; } catch (e) {}
-  try { const c2 = await idbGet('dabt_sales_cache'); if (c2 && Array.isArray(c2.rows)) DAB.sal = c2.rows; } catch (e) {}
-  return ok;
+  if (!gotPur) DAB.pur = [];
+  if (!gotSal) DAB.sal = [];
+  return gotPur && gotSal;
 }
 
 /* ---------- الكتابة في القاعدة عبر الجسر بمعلّقات آمنة (نمط الجسر — 06an) ---------- */
@@ -9755,6 +9776,7 @@ function dafN(v) { const x = parseFloat(String(v ?? '').replace(/,/g, '').replac
 
 /* ---------- سحب جدول مدفوعات عبر الجسر (بمرآة دون اتصال — نمط 06ap) ---------- */
 async function dafPullBridge() {
+  DAF.pays = []; DAF.cols = null; DAF.map = null; DAF.tableOk = false;
   let ok = false;
   if (typeof BRIDGE !== 'undefined' && BRIDGE && BRIDGE.base) {
     try {
@@ -9768,7 +9790,6 @@ async function dafPullBridge() {
     } catch (e) { ok = false; }
     if (ok) return true;
   }
-  try { const c = await idbGet('dafat_cache'); if (c && Array.isArray(c.rows)) { DAF.pays = c.rows; DAF.cols = c.cols || null; DAF.map = dafMapCols(DAF.cols); } } catch (e) {}
   return ok;
 }
 
